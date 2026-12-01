@@ -25,14 +25,15 @@ import com.winlator.xenvironment.RootFSInstaller;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -48,13 +49,17 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.IntConsumer;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 final class WindowsEnvironment {
     static final int CONTAINER_ID = 1;
     private static final String RESET_PENDING = "vm_reset_pending";
-    private static final String IMPORTS = "WinDroid/Imports";
+    static final String IMPORTS = "WinDroid/Imports";
     private static final long STORAGE_RESERVE = 32L * 1024 * 1024;
     private static final long SHORTCUT_LIMIT = 1024L * 1024;
+    private static final Pattern INVALID_FILENAME = Pattern.compile("[\\p{Cntrl}<>:\"/\\\\|?*]");
+    private static final Pattern RESERVED_FILENAME = Pattern.compile("(?i)(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\\..*)?");
     private static final String[] SHORTCUT_LOCATIONS = {
         "users/" + RootFS.USER + "/Desktop",
         "users/Public/Desktop",
@@ -180,7 +185,74 @@ final class WindowsEnvironment {
         return drive;
     }
 
-    String importInstaller(Uri uri) throws IOException {
+    ImportedFiles importFiles(List<Uri> selection) throws IOException {
+        if (selection.isEmpty()) throw new WinDroidException(R.string.wd_error_read_selection);
+        File root = importRoot();
+        String id = UUID.randomUUID().toString();
+        ImportSource first = readImportSource(selection.get(0));
+        int extension = first.name.lastIndexOf('.');
+        String stem = extension > 0 ? first.name.substring(0, extension) : first.name;
+        int labelEnd = stem.offsetByCodePoints(0, Math.min(45, stem.codePointCount(0, stem.length())));
+        String label = stem.substring(0, labelEnd);
+        if (label.startsWith(".")) label = "_" + label;
+        String folderName = label + "-" + id.substring(0, 8);
+        String destination = IMPORTS + "/" + folderName;
+        File staging = new File(root, ".pending-" + id);
+        File content = new File(staging, "files");
+        if (!content.mkdirs()) throw new WinDroidException(R.string.wd_error_create_import_folder);
+        try {
+            Set<String> names = new HashSet<>();
+            boolean automatic = false;
+            for (int i = 0; i < selection.size(); i++) {
+                Uri uri = selection.get(i);
+                ImportSource source = i == 0 ? first : readImportSource(uri);
+                boolean zip = source.name.toLowerCase(Locale.ROOT).endsWith(".zip");
+                if (zip) {
+                    File folder = content;
+                    if (selection.size() > 1) {
+                        String name = safeImportFilename(source.name.substring(0, source.name.length() - 4));
+                        folder = new File(content, reserveImportName(names, name));
+                        Files.createDirectory(folder.toPath());
+                    }
+                    File archive = Files.createTempFile(staging.toPath(), "archive-", ".zip").toFile();
+                    importSource(uri, source.size, archive);
+                    WindowsZipImport.extract(archive, folder.toPath(), availableImportSpace(root));
+                    Files.delete(archive.toPath());
+                }
+                else {
+                    File file = new File(content, reserveImportName(names, source.name));
+                    importSource(uri, source.size, file);
+                    if (selection.size() == 1 && isInstaller(file)) {
+                        validateInstaller(file);
+                        automatic = true;
+                    }
+                }
+            }
+            List<String> programs = new ArrayList<>();
+            if (automatic) programs.add(destination + "/" + first.name);
+            else {
+                try (Stream<Path> files = Files.walk(content.toPath())) {
+                    files.map(Path::toFile)
+                            .filter(file -> file.isFile() && isInstaller(file) && isValidInstaller(file))
+                            .map(file -> destination + "/" + content.toPath().relativize(file.toPath()))
+                            .sorted(String.CASE_INSENSITIVE_ORDER)
+                            .forEach(programs::add);
+                }
+            }
+            try {
+                Files.move(content.toPath(), new File(root, folderName).toPath());
+            }
+            catch (IOException error) {
+                throw new WinDroidException(R.string.wd_error_save_import, error);
+            }
+            return new ImportedFiles(destination, programs, automatic);
+        }
+        finally {
+            FileUtils.delete(staging);
+        }
+    }
+
+    private ImportSource readImportSource(Uri uri) {
         String name = null;
         long size = -1;
         try (Cursor cursor = context.getContentResolver().query(uri,
@@ -192,13 +264,101 @@ final class WindowsEnvironment {
                 if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn);
             }
         }
-        boolean msi = name != null && WindowsInstaller.hasMsiExtension(name);
-        if (name != null && !msi && !WindowsExecutable.hasExeExtension(name)) {
-            throw new WinDroidException(R.string.wd_error_installer_extension);
-        }
+        return new ImportSource(safeImportFilename(name), size);
+    }
+
+    private void importSource(Uri uri, long size, File file) throws IOException {
+        long space = availableImportSpace(file.getParentFile());
+        if (size > space) throw new WinDroidException(R.string.wd_error_import_space);
         try (InputStream input = context.getContentResolver().openInputStream(uri)) {
             if (input == null) throw new WinDroidException(R.string.wd_error_read_file);
-            return saveInstaller(input, name, msi, size, null, null);
+            byte[] buffer = new byte[128 * 1024];
+            try (BufferedOutputStream output = new BufferedOutputStream(Files.newOutputStream(file.toPath()))) {
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    space -= count;
+                    if (space < 0) throw new WinDroidException(R.string.wd_error_import_space);
+                    output.write(buffer, 0, count);
+                }
+            }
+        }
+    }
+
+    private static String reserveImportName(Set<String> names, String name) throws IOException {
+        if (!names.add(name.toLowerCase(Locale.ROOT))) {
+            throw new WinDroidException(R.string.wd_error_import_duplicate);
+        }
+        return name;
+    }
+
+    static boolean isWindowsFilename(String name) {
+        return !name.isEmpty() && !name.endsWith(".") && !name.endsWith(" ")
+                && name.getBytes(StandardCharsets.UTF_8).length <= 255
+                && !INVALID_FILENAME.matcher(name).find() && !RESERVED_FILENAME.matcher(name).matches();
+    }
+
+    private static String safeImportFilename(String name) {
+        if (name == null) return "file";
+        if (isWindowsFilename(name)) return name;
+        name = INVALID_FILENAME.matcher(name).replaceAll("_").replaceFirst("[. ]+$", "");
+        if (name.isEmpty()) return "file";
+        if (RESERVED_FILENAME.matcher(name).matches()) name = "_" + name;
+        if (name.getBytes(StandardCharsets.UTF_8).length <= 255) return name;
+        int dot = name.lastIndexOf('.');
+        String extension = dot > 0 && name.length() - dot <= 16 ? name.substring(dot) : "";
+        return name.substring(0, name.offsetByCodePoints(0, 45)) + extension;
+    }
+
+    private static boolean isInstaller(File file) {
+        return WindowsExecutable.hasExeExtension(file.getName()) || WindowsInstaller.hasMsiExtension(file.getName());
+    }
+
+    private static boolean isValidInstaller(File file) {
+        try {
+            validateInstaller(file);
+            return true;
+        }
+        catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    static void validateInstaller(File file) throws IOException {
+        if (WindowsInstaller.hasMsiExtension(file.getName())) WindowsInstaller.validateMsi(file);
+        else WindowsExecutable.validate(file);
+    }
+
+    private File importRoot() throws IOException {
+        File root = resolve(IMPORTS);
+        if (!root.isDirectory() && !root.mkdirs()) throw new WinDroidException(R.string.wd_error_create_import_folder);
+        return root;
+    }
+
+    private static long availableImportSpace(File folder) throws IOException {
+        long space = folder.getUsableSpace() - STORAGE_RESERVE;
+        if (space <= 0) throw new WinDroidException(R.string.wd_error_import_space);
+        return space;
+    }
+
+    private static final class ImportSource {
+        final String name;
+        final long size;
+
+        ImportSource(String name, long size) {
+            this.name = name;
+            this.size = size;
+        }
+    }
+
+    static final class ImportedFiles {
+        final String folder;
+        final List<String> programs;
+        final boolean automatic;
+
+        ImportedFiles(String folder, List<String> programs, boolean automatic) {
+            this.folder = folder;
+            this.programs = programs;
+            this.automatic = automatic;
         }
     }
 
@@ -213,10 +373,9 @@ final class WindowsEnvironment {
                                  StoreDownload download, String expectedHash) throws IOException {
         String filename = safeImportName(name, msi ? ".msi" : ".exe");
         String id = UUID.randomUUID().toString();
-        File root = resolve(IMPORTS);
-        if (!root.isDirectory() && !root.mkdirs()) throw new WinDroidException(R.string.wd_error_create_import_folder);
-        long space = root.getUsableSpace() - STORAGE_RESERVE;
-        if (space <= 0 || size > space) throw new WinDroidException(R.string.wd_error_import_space);
+        File root = importRoot();
+        long space = availableImportSpace(root);
+        if (size > space) throw new WinDroidException(R.string.wd_error_import_space);
 
         File staging = new File(root, ".pending-" + id);
         if (!staging.mkdir()) throw new WinDroidException(R.string.wd_error_create_import_folder);
@@ -249,8 +408,7 @@ final class WindowsEnvironment {
                 }
                 output.getFD().sync();
             }
-            if (msi) WindowsInstaller.validateMsi(executable);
-            else WindowsExecutable.validate(executable);
+            validateInstaller(executable);
             if (!staging.renameTo(new File(root, id))) throw new WinDroidException(R.string.wd_error_save_import);
             return IMPORTS + "/" + id + "/" + filename;
         }
@@ -381,6 +539,27 @@ final class WindowsEnvironment {
         return programs;
     }
 
+    Map<String, String> installedExecutableSnapshot() {
+        Map<String, String> programs = new LinkedHashMap<>();
+        String[] folders = {"Program Files", "Program Files (x86)",
+                "users/" + RootFS.USER + "/AppData/Local/Programs"};
+        for (String folder : folders) {
+            File directory = WindowsAppInfo.resolveWindowsPath(drive, drive, folder);
+            if (directory == null) continue;
+            try (Stream<Path> paths = Files.walk(directory.toPath())) {
+                paths.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                        .map(Path::toFile)
+                        .filter(file -> WindowsExecutable.hasExeExtension(file.getName())
+                                && !isUninstaller(file.getName()) && isApplicationPath(relativePath(file)))
+                        .forEach(file -> programs.put(relativePath(file), fileSnapshot(file)));
+            }
+            catch (IOException | RuntimeException ignored) {
+                // A program may be moving files while the other installation locations are scanned.
+            }
+        }
+        return programs;
+    }
+
     Map<String, String> installedProgramLinks(Iterable<String> paths) {
         Map<String, String> apps = new LinkedHashMap<>();
         Set<String> shortcutTargets = new HashSet<>();
@@ -471,10 +650,12 @@ final class WindowsEnvironment {
         return file.lastModified() + ":" + file.length();
     }
 
-    List<String> browse(String directory) throws IOException {
-        File[] entries = resolve(directory).listFiles(file -> !FileUtils.isSymlink(file)
-                && !file.getName().startsWith(".")
-                && (file.isDirectory() || WindowsExecutable.hasExeExtension(file.getName())));
+    List<String> browse(String directory, boolean allFiles) throws IOException {
+        File folder = allFiles && directory.equals(IMPORTS) ? importRoot() : resolve(directory);
+        File[] entries = folder.listFiles(file -> !FileUtils.isSymlink(file)
+                && !(directory.equals(IMPORTS) && file.getName().startsWith(".pending-"))
+                && (allFiles || !file.getName().startsWith("."))
+                && (allFiles || file.isDirectory() || WindowsExecutable.hasExeExtension(file.getName())));
         if (entries == null) throw new WinDroidException(R.string.wd_error_browse);
         Arrays.sort(entries, Comparator.comparing(File::isFile)
                 .thenComparing(File::getName, String.CASE_INSENSITIVE_ORDER));

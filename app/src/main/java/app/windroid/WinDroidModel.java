@@ -36,6 +36,7 @@ import java.util.concurrent.Executors;
 public final class WinDroidModel extends AndroidViewModel {
     private static final String TAG = "WinDroid";
     private static final String INSTALL_SNAPSHOT = "install_snapshot";
+    private static final String INSTALL_FILES_SNAPSHOT = "install_files_snapshot";
     private static final ExecutorService WINDOWS_WORKER = Executors.newSingleThreadExecutor();
     private static final ExecutorService ICON_WORKER = Executors.newSingleThreadExecutor();
     private static boolean resetInProgress;
@@ -44,6 +45,8 @@ public final class WinDroidModel extends AndroidViewModel {
     final MutableLiveData<Launch> launch = new MutableLiveData<>();
     final MutableLiveData<List<String>> runtimeResults = new MutableLiveData<>();
     final MutableLiveData<List<String>> installation = new MutableLiveData<>();
+    final MutableLiveData<WindowsEnvironment.ImportedFiles> importedFiles = new MutableLiveData<>();
+    final MutableLiveData<MissingInstallerFiles> missingInstallerFiles = new MutableLiveData<>();
     final MutableLiveData<String> appInfoChanged = new MutableLiveData<>();
     final MutableLiveData<Boolean> installedAppsChanged = new MutableLiveData<>();
     final MutableLiveData<Boolean> customWallpaper = new MutableLiveData<>();
@@ -136,6 +139,8 @@ public final class WinDroidModel extends AndroidViewModel {
             environment = null;
             launch.setValue(null);
             installation.setValue(null);
+            importedFiles.setValue(null);
+            missingInstallerFiles.setValue(null);
             appInfoRevision++;
             appInfo.evictAll();
             loadingAppInfo.clear();
@@ -177,19 +182,67 @@ public final class WinDroidModel extends AndroidViewModel {
         });
     }
 
-    void installFile(Uri uri) {
-        if (!canOpen()) return;
+    void importFiles(List<Uri> selection) {
+        if (selection.isEmpty() || !canOpen()) return;
         busy = true;
         status.setValue(new Status(R.string.wd_status_importing, Status.Kind.BUSY, -1));
         WINDOWS_WORKER.execute(() -> {
             try {
-                launchInstaller(environment.importInstaller(uri), null);
+                WindowsEnvironment.ImportedFiles result = environment.importFiles(selection);
+                if (result.automatic) prepareLocalInstaller(result.programs.get(0), true);
+                else {
+                    main.post(() -> {
+                        ready();
+                        importedFiles.setValue(result);
+                    });
+                }
             }
             catch (Exception error) {
-                Log.e(TAG, "Executable import failed", error);
+                Log.e(TAG, "File import failed", error);
                 main.post(() -> report(error, R.string.wd_error_read_selection));
             }
         });
+    }
+
+    void installImportedFile(String path, boolean checkSources) {
+        if (!canOpen()) return;
+        busy = true;
+        status.setValue(new Status(R.string.wd_status_checking_program, Status.Kind.BUSY, -1));
+        WINDOWS_WORKER.execute(() -> {
+            try {
+                prepareLocalInstaller(path, checkSources);
+            }
+            catch (Exception error) {
+                Log.w(TAG, "Unable to start imported Windows file", error);
+                main.post(() -> report(error, R.string.wd_error_open_program));
+            }
+        });
+    }
+
+    private void prepareLocalInstaller(String path, boolean checkSources) throws IOException {
+        File file = environment.resolve(path);
+        WindowsEnvironment.validateInstaller(file);
+        if (checkSources && WindowsExecutable.hasExeExtension(file.getName())) {
+            List<String> missing = InnoExternalFiles.missing(environment.drive(), file);
+            if (!missing.isEmpty()) {
+                main.post(() -> {
+                    ready();
+                    missingInstallerFiles.setValue(new MissingInstallerFiles(path, missing));
+                });
+                return;
+            }
+        }
+        launchInstaller(path, null);
+    }
+
+    static final class MissingInstallerFiles {
+        final String installer;
+        final List<String> paths;
+
+        MissingInstallerFiles(String installer, List<String> paths) {
+            this.installer = installer;
+            this.paths = paths;
+        }
     }
 
     void installFromStore(WinDroidStoreCatalog.App app, WinDroidStoreCatalog.Installer installer,
@@ -227,14 +280,16 @@ public final class WinDroidModel extends AndroidViewModel {
     private void launchInstaller(String path, StoreDownload download) throws IOException {
         File file = environment.resolve(path);
         String snapshot = new JSONObject(environment.programSnapshot()).toString();
+        String fileSnapshot = new JSONObject(environment.installedExecutableSnapshot()).toString();
         if (download != null) download.checkCancelled();
-        if (!preferences.edit().putString(INSTALL_SNAPSHOT, snapshot).commit()) {
+        if (!preferences.edit().putString(INSTALL_SNAPSHOT, snapshot)
+                .putString(INSTALL_FILES_SNAPSHOT, fileSnapshot).commit()) {
             throw new WinDroidException(R.string.wd_error_save_installation);
         }
         main.post(() -> {
             storeDownload = null;
             if (download != null && download.isCancelled()) {
-                preferences.edit().remove(INSTALL_SNAPSHOT).apply();
+                clearInstallationSnapshot();
                 ready();
                 return;
             }
@@ -548,6 +603,7 @@ public final class WinDroidModel extends AndroidViewModel {
             JSONObject before = loadMap(INSTALL_SNAPSHOT);
             boolean changed = false;
             boolean foundNewApp = false;
+            List<String> newExecutables = new ArrayList<>();
             try {
                 Map<String, String> snapshot = prepared.programSnapshot();
                 Map<String, String> installed = prepared.installedProgramLinks(snapshot.keySet());
@@ -558,6 +614,20 @@ public final class WinDroidModel extends AndroidViewModel {
                         foundNewApp = true;
                         break;
                     }
+                }
+                if (!foundNewApp && preferences.contains(INSTALL_FILES_SNAPSHOT)) {
+                    JSONObject filesBefore = loadMap(INSTALL_FILES_SNAPSHOT);
+                    Set<String> known = new HashSet<>(installed.values());
+                    prepared.installedExecutableSnapshot().forEach((path, stamp) -> {
+                        if (!known.contains(path) && !stamp.equals(filesBefore.optString(path))) {
+                            try {
+                                prepared.launchTarget(path);
+                                newExecutables.add(path);
+                            }
+                            catch (IOException ignored) {}
+                        }
+                    });
+                    newExecutables.sort(String.CASE_INSENSITIVE_ORDER);
                 }
             }
             catch (RuntimeException error) {
@@ -573,7 +643,7 @@ public final class WinDroidModel extends AndroidViewModel {
                 else report(launchError);
                 if (libraryChanged) installedAppsChanged.setValue(true);
                 if (detected) acknowledgeInstallation();
-                else installation.setValue(new ArrayList<>());
+                else installation.setValue(newExecutables);
             });
         });
     }
@@ -613,8 +683,12 @@ public final class WinDroidModel extends AndroidViewModel {
     }
 
     void acknowledgeInstallation() {
-        preferences.edit().remove(INSTALL_SNAPSHOT).apply();
+        clearInstallationSnapshot();
         installation.setValue(null);
+    }
+
+    private void clearInstallationSnapshot() {
+        preferences.edit().remove(INSTALL_SNAPSHOT).remove(INSTALL_FILES_SNAPSHOT).apply();
     }
 
     List<String> library() {

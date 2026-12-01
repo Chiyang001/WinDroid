@@ -367,6 +367,25 @@ public class PEParser {
         return ((ImageResourceDirectoryEntry)root.entries.get(0)).directory;
     }
 
+    public static ByteBuffer readRawResource(File file, int id, int maxSize) {
+        PEParser parser = new PEParser(file);
+        ImageResourceDirectory resources = parser.resourceType((byte)10);
+        if (resources == null) return null;
+        for (ImageResourceEntry entry : resources.entries) {
+            if (!(entry instanceof ImageResourceDirectoryEntry)) continue;
+            ImageResourceDirectoryEntry resource = (ImageResourceDirectoryEntry)entry;
+            if (resource.nameIsString || resource.name != id) continue;
+            for (ImageResourceDataEntry data : parser.readImageResourceDataEntries(resource.directory)) {
+                if (data.size > maxSize) continue;
+                long offset = (long)data.offsetToData - parser.resourcesRVA + parser.resourcesOffset;
+                if (offset >= 0 && offset <= Integer.MAX_VALUE) {
+                    return parser.readResourceData((int)offset, data.size);
+                }
+            }
+        }
+        return null;
+    }
+
     private ArrayList<Integer> shellIconImages(int index) {
         ArrayList<Integer> images = new ArrayList<>();
         ImageResourceDirectory groups = resourceType(RT_GROUP_ICON);

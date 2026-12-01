@@ -1,4 +1,4 @@
-<p align="center"><img src="./design/windroid-launcher.svg" alt="WinDroid 启动图标" width="112" height="112" align="middle"> &emsp;│&emsp; <a href="https://github.com/Chiyang001"><img src="./design/developer-logo-square.svg" alt="炽阳001开发者标志" width="112" height="112" align="middle"></a></p>
+<p align="center"><img src="./design/windroid-launcher.svg" alt="WinDroid 启动图标" width="112" height="112" align="middle"> &emsp;│&emsp; <a href="https://space.bilibili.com/404891612"><img src="./design/developer-logo-square.svg" alt="炽阳001开发者标志" width="112" height="112" align="middle"></a></p>
 
 <h1 align="center">WinDroid</h1>
 
@@ -25,7 +25,7 @@ WinDroid 使用 **Wine** 和 **Box64** 在 ARM64 安卓设备上运行 32 位 x8
 | 功能 | 使用方式 |
 | --- | --- |
 | Windows 桌面 | 横屏打开开始菜单、任务栏和文件管理器，从桌面图标启动应用。 |
-| 本机安装 | 选择 EXE 或 MSI 安装包，也可从虚拟 `C:` 盘添加便携程序。 |
+| 文件导入 | 支持 EXE、MSI、ZIP 和普通文件，可多选同目录文件。ZIP 解压时保留目录结构。 |
 | 应用商店 | 离线浏览 WinGet 社区目录，联网下载选定版本的安装包并核对 SHA-256。 |
 | 触控与键盘 | 切换直接触控或模拟触控板，使用左右键、滚轮及常用键盘快捷键。 |
 | 应用快捷方式 | 从 Windows 开始菜单和桌面识别应用，固定到 WinDroid 首页或 Android 桌面。 |
@@ -36,7 +36,7 @@ WinDroid 使用 **Wine** 和 **Box64** 在 ARM64 安卓设备上运行 32 位 x8
 设备基线为 **ARM64、Android 8.0 或更高版本、4 KB 内存页**，使用 Android 主用户。具体机型和 Windows 软件的实测结果见 [兼容性记录](./COMPATIBILITY.md)。
 
 1. 安装已签名的 APK，打开 WinDroid 并等待「运行环境已就绪」。内置运行环境可离线初始化。
-2. 在「主页」点「启动桌面」，或点「安装软件」后选择本机的 EXE / MSI。也可以在「商店」浏览并下载软件。
+2. 在「主页」点「启动桌面」，或点「导入或安装 → 从本机导入文件」。可以选择 EXE、MSI、ZIP 或普通文件，也可以在「商店」浏览并下载软件。
 3. 在「软件」打开已识别的程序。长按程序卡片可固定到首页或添加到手机桌面。
 4. 点程序窗口边缘的把手，展开「键盘」「操作」和「退出」。在「操作」切换指针模式，在「键盘」发送 Ctrl+C、Ctrl+V、Ctrl+Alt+Del 等快捷键。
 

@@ -5,6 +5,8 @@ import android.animation.PropertyValuesHolder;
 import android.animation.StateListAnimator;
 import android.animation.ValueAnimator;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
@@ -49,6 +51,7 @@ import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -100,8 +103,10 @@ public final class WinDroidActivity extends AppCompatActivity {
     private AlertDialog installationDialog;
     private String pendingDesktopPin;
 
-    private final ActivityResultLauncher<String[]> picker = registerForActivityResult(
-            new ActivityResultContracts.OpenDocument(), this::onFileSelected);
+    private final ActivityResultLauncher<Intent> picker = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (result.getResultCode() == RESULT_OK) onFilesSelected(result.getData());
+            });
     private final ActivityResultLauncher<Intent> wallpaperPicker = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(), result -> {
                 Intent data = result.getData();
@@ -174,6 +179,22 @@ public final class WinDroidActivity extends AppCompatActivity {
         model.installation.observe(this, paths -> {
             if (paths != null) showInstallationResult(paths);
         });
+        model.importedFiles.observe(this, files -> {
+            if (files == null) return;
+            model.importedFiles.setValue(null);
+            showImportedFiles(files);
+        });
+        model.missingInstallerFiles.observe(this, missing -> {
+            if (missing == null) return;
+            model.missingInstallerFiles.setValue(null);
+            new AlertDialog.Builder(this, R.style.WinDroidDialogTheme)
+                    .setTitle(R.string.wd_import_missing_title)
+                    .setMessage(getString(R.string.wd_import_missing_message, TextUtils.join("\n", missing.paths)))
+                    .setPositiveButton(R.string.wd_import_choose_files, (dialog, which) -> chooseImportFiles())
+                    .setNeutralButton(R.string.wd_import_run_anyway, (dialog, which) -> model.installImportedFile(missing.installer, false))
+                    .setNegativeButton(R.string.wd_cancel, null)
+                    .show();
+        });
         model.installedAppsChanged.observe(this, change -> refreshLibrary());
         model.appInfoChanged.observe(this, path -> {
             WindowsAppInfo app = model.appInfo(path);
@@ -233,7 +254,7 @@ public final class WinDroidActivity extends AppCompatActivity {
         buildSoftware(createPage(Page.SOFTWARE));
         store = new WinDroidStore(this, palette, model, createPage(Page.STORE));
         addBlock(createPage(Page.MY), profile.buildMy(() -> showPage(Page.ABOUT, true), this::recreate, model,
-                () -> WinDroidRuntimeLibrary.show(this, model, this::chooseInstaller)), 0);
+                () -> WinDroidRuntimeLibrary.show(this, model, this::chooseImportFiles)), 0);
         addBlock(createPage(Page.ABOUT), profile.buildAbout(() -> showPage(Page.MY, true)), 0);
 
         navHost = new FrameLayout(this);
@@ -470,20 +491,30 @@ public final class WinDroidActivity extends AppCompatActivity {
     }
 
     private void chooseInstallSource() {
-        CharSequence[] sources = {getText(R.string.wd_install_from_device), getText(R.string.wd_install_from_store)};
+        CharSequence[] sources = {getText(R.string.wd_install_from_device), getText(R.string.wd_install_from_store),
+                getText(R.string.wd_import_browse)};
         new AlertDialog.Builder(this, R.style.WinDroidDialogTheme)
                 .setTitle(R.string.wd_home_install_software)
                 .setItems(sources, (dialog, which) -> {
-                    if (which == 0) chooseInstaller();
-                    else showPage(Page.STORE, true);
+                    if (which == 0) chooseImportFiles();
+                    else if (which == 1) showPage(Page.STORE, true);
+                    else browse(WindowsEnvironment.IMPORTS, true);
                 })
                 .setNegativeButton(R.string.wd_cancel, null)
                 .show();
     }
 
-    private void chooseInstaller() {
+    private void chooseImportFiles() {
         if (!model.canOpen()) return;
-        picker.launch(new String[]{"*/*"});
+        try {
+            picker.launch(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*")
+                    .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true));
+        }
+        catch (ActivityNotFoundException unavailable) {
+            showNotice(getString(R.string.wd_error_read_selection));
+        }
     }
 
     void pickWallpaper() {
@@ -503,8 +534,18 @@ public final class WinDroidActivity extends AppCompatActivity {
         }
     }
 
-    private void onFileSelected(Uri uri) {
-        if (uri != null) model.installFile(uri);
+    private void onFilesSelected(Intent data) {
+        if (data == null) return;
+        LinkedHashSet<Uri> selection = new LinkedHashSet<>();
+        ClipData files = data.getClipData();
+        if (files != null) {
+            for (int i = 0; i < files.getItemCount(); i++) {
+                Uri uri = files.getItemAt(i).getUri();
+                if (uri != null) selection.add(uri);
+            }
+        }
+        if (data.getData() != null) selection.add(data.getData());
+        model.importFiles(new ArrayList<>(selection));
     }
 
     private void update(WinDroidModel.Status state) {
@@ -711,7 +752,8 @@ public final class WinDroidActivity extends AppCompatActivity {
             builder.setMessage(R.string.wd_installation_no_new_shortcuts);
         }
         else {
-            builder.setItems(shortcutLabels(paths), (dialog, which) -> saveEntry(paths.get(which)));
+            builder.setItems(paths.stream().map(WinDroidActivity::windowsPath).toArray(String[]::new),
+                    (dialog, which) -> saveEntry(paths.get(which)));
         }
         installationDialog = builder
                 .setNegativeButton(R.string.wd_close, null)
@@ -744,11 +786,54 @@ public final class WinDroidActivity extends AppCompatActivity {
         return labels;
     }
 
+    private void showImportedFiles(WindowsEnvironment.ImportedFiles result) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(R.string.wd_import_done);
+        if (result.programs.isEmpty()) {
+            builder.setMessage(getString(R.string.wd_import_location, windowsPath(result.folder)));
+        }
+        else {
+            String[] names = result.programs.stream()
+                    .map(path -> path.substring(result.folder.length() + 1).replace('/', '\\'))
+                    .toArray(String[]::new);
+            builder.setItems(names, (dialog, which) -> openImportedFile(result.programs.get(which)));
+        }
+        builder.setNegativeButton(R.string.wd_close, null)
+                .setNeutralButton(R.string.wd_import_browse, (dialog, which) -> browse(result.folder, true))
+                .show();
+    }
+
+    private void openImportedFile(String path) {
+        String name = path.substring(path.lastIndexOf('/') + 1);
+        if (WindowsInstaller.hasMsiExtension(name)) {
+            model.installImportedFile(path, true);
+            return;
+        }
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(name)
+                .setNegativeButton(R.string.wd_close, null);
+        if (WindowsExecutable.hasExeExtension(name)) {
+            builder.setItems(new CharSequence[]{getText(R.string.wd_import_run), getText(R.string.wd_import_add_app)},
+                    (dialog, which) -> {
+                        if (which == 0) model.installImportedFile(path, true);
+                        else saveEntry(path);
+                    });
+        }
+        else {
+            String location = windowsPath(path);
+            builder.setMessage(location).setPositiveButton(R.string.wd_import_copy_path, (dialog, which) ->
+                    getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(name, location)));
+        }
+        builder.show();
+    }
+
     private void browse(String directory) {
+        browse(directory, false);
+    }
+
+    private void browse(String directory, boolean imported) {
         if (!model.canOpen()) return;
         try {
-            List<String> paths = model.environment().browse(directory);
-            boolean hasParent = !directory.isEmpty();
+            List<String> paths = model.environment().browse(directory, imported);
+            boolean hasParent = !directory.isEmpty() && (!imported || !directory.equals(WindowsEnvironment.IMPORTS));
             ArrayList<String> labels = new ArrayList<>();
             if (hasParent) labels.add(getString(R.string.wd_browse_parent));
             for (String path : paths) {
@@ -757,16 +842,17 @@ public final class WinDroidActivity extends AppCompatActivity {
             }
             String title = "C:\\" + directory.replace('/', '\\');
             AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(title).setNegativeButton(R.string.wd_cancel, null);
-            if (labels.isEmpty()) builder.setMessage(R.string.wd_browse_empty);
+            if (labels.isEmpty()) builder.setMessage(imported ? R.string.wd_import_folder_empty : R.string.wd_browse_empty);
             else builder.setItems(labels.toArray(new String[0]), (dialog, index) -> {
                 if (hasParent && index == 0) {
                     int separator = directory.lastIndexOf('/');
-                    browse(separator < 0 ? "" : directory.substring(0, separator));
+                    browse(separator < 0 ? "" : directory.substring(0, separator), imported);
                     return;
                 }
                 String path = paths.get(index - (hasParent ? 1 : 0));
                 try {
-                    if (model.environment().resolve(path).isDirectory()) browse(path);
+                    if (model.environment().resolve(path).isDirectory()) browse(path, imported);
+                    else if (imported) openImportedFile(path);
                     else saveEntry(path);
                 }
                 catch (IOException error) {
