@@ -143,6 +143,44 @@ public class Container {
         this.drives = drives;
     }
 
+    /**
+     * Ensures the container has a D: drive mapped to the phone's Downloads folder.
+     * Existing drive letters are preserved; the missing D: entry is appended when needed.
+     * @return true when the D: drive was added or repointed.
+     */
+    public boolean ensureDDriveExists() {
+        boolean foundD = false;
+        boolean dPointsToDownload = false;
+
+        for (Drive drive : drivesIterator(drives)) {
+            if (!drive.letter.equalsIgnoreCase("D")) continue;
+            foundD = true;
+            if (AppUtils.DIRECTORY_DOWNLOADS.equals(drive.path)) dPointsToDownload = true;
+        }
+
+        if (foundD && dPointsToDownload) return false;
+
+        StringBuilder rebuilt = new StringBuilder();
+        for (Drive drive : drivesIterator(drives)) {
+            if (rebuilt.length() > 0) rebuilt.append("");
+            if (drive.letter.equalsIgnoreCase("D")) {
+                rebuilt.append("D:").append(AppUtils.DIRECTORY_DOWNLOADS);
+            }
+            else {
+                rebuilt.append(drive.letter).append(":").append(drive.path);
+            }
+        }
+
+        if (!foundD) {
+            if (rebuilt.length() > 0) rebuilt.append("");
+            rebuilt.append("D:").append(AppUtils.DIRECTORY_DOWNLOADS);
+        }
+
+        setDrives(rebuilt.toString());
+        saveData();
+        return true;
+    }
+
     public byte getHUDMode() {
         return hudMode;
     }
