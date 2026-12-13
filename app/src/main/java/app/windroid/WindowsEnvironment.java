@@ -139,6 +139,8 @@ final class WindowsEnvironment {
         }
         if (container == null) throw new WinDroidException(R.string.wd_error_create_disk);
 
+        container.ensureDDriveExists();
+
         File drive = new File(container.getRootDir().getCanonicalFile(), ".wine/drive_c");
         if (!drive.isDirectory() || !drive.equals(drive.getCanonicalFile())) {
             throw new WinDroidException(R.string.wd_error_read_disk);
